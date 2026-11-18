@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "Goma Immo"
+description = "Plateforme locale d'intermédiation immobilière et foncière à Goma, en République démocratique du Congo, avec annonces, estimations indicatives, découverte géolocalisée et demandes de mise en relation."
+version = "1.0.0"
+id = "artifacts/goma-immo"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 21016
+
+[services.development]
+run = "pnpm --filter @workspace/goma-immo run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/goma-immo", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/goma-immo/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "21016"
+BASE_PATH = "/"
