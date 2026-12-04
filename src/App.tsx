@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -6,7 +6,6 @@ import {
   BadgeCheck,
   BedDouble,
   Building2,
-  Check,
   Clock,
   ChevronRight,
   CircleAlert,
@@ -17,7 +16,9 @@ import {
   LandPlot,
   LogIn,
   LogOut,
+  LocateFixed,
   MapPin,
+  Phone,
   ImagePlus,
   Pencil,
   Search,
@@ -42,15 +43,25 @@ import {
   useHealthCheck,
   useListProperties,
 } from '@workspace/api-client-react';
-import type { Property, PropertyCategory, PropertyMedia, TransactionType, ValuationInput, ValuationResult } from '@workspace/api-client-react';
+import type { Property, PropertyCategory, PropertyDocumentStatus, PropertyMedia, TransactionType, ValuationInput, ValuationResult } from '@workspace/api-client-react';
 import { ErrorBoundary } from '@/components/error-boundary';
+import type { MapProperty } from '@/components/property-map';
+import { isWithinGoma } from '@/lib/goma-location';
 import { AuthProvider, useAuth } from '@/lib/auth-context';
+import { InsufficientComparableDataError } from '@/lib/property-price-predictor';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { AuthPage } from '@/pages/auth';
+import { createUuid } from '@/lib/uuid';
+import { AuthPage, PasswordRecoveryPage, PasswordResetPage } from '@/pages/auth';
+import { ProfilePage } from '@/pages/profile';
+import { MessageNavigation, MessagesPage } from '@/pages/messages';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Route, Switch, Link, useLocation, useRoute, Router as WouterRouter } from 'wouter';
+import 'leaflet/dist/leaflet.css';
 
+const PropertyMap = lazy(() =>
+  import('@/components/property-map').then(({ PropertyMap: map }) => ({ default: map })),
+);
 const queryClient = new QueryClient();
 const categoryLabels: Record<PropertyCategory, string> = {
   house: 'Maison',
@@ -59,13 +70,29 @@ const categoryLabels: Record<PropertyCategory, string> = {
   commercial: 'Local commercial',
 };
 const transactionLabels: Record<TransactionType, string> = { sale: 'À vendre', rent: 'À louer' };
+const documentStatusLabels: Record<PropertyDocumentStatus, string> = {
+  complete_certified: 'Tous les documents disponibles et certifiés',
+  partially_available: 'Documents disponibles, mais partiellement',
+};
 const formatUsd = (value: number) =>
   new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(value);
+const homeHeroImages = [
+  '/images/Goma, Democratic Republic of Congo 🇨🇩.jpg',
+  '/images/Goma SERENA.jpg',
+  '/images/Goma.jpg',
+  '/images/860469072546038809.jpg',
+  '/images/Terrain à vendre.jpg',
+  '/images/939774647258470075.jpg',
+  '/images/834432637209903764.jpg',
+  '/images/778489485638387221.jpg',
+  '/images/721701909013684000.jpg',
+  '/images/434738170292908283.jpg',
+];
 
 function Brand() {
   return (
     <Link href="/" className="flex items-center gap-3 no-underline" aria-label="Goma Immo, accueil">
-      <span className="brand-mark"><House size={19} strokeWidth={1.8} /></span>
+      <img className="brand-mark" src="/logo-goma-immo-mark.svg" alt="" />
       <span className="font-display text-[18px] font-extrabold tracking-[-.055em] text-black">goma<span className="text-[#c96d4b]">.</span>immo</span>
     </Link>
   );
@@ -92,7 +119,9 @@ function Header() {
           {!authLoading && (user ? (
             <div className="auth-header-actions">
               <Link href="/mes-annonces" className={`nav-link ${location === '/mes-annonces' ? 'active' : ''}`}>Mes annonces</Link>
-              {role === 'admin' && <Link href="/moderation" className={`nav-link ${location === '/moderation' ? 'active' : ''}`}><ShieldCheck size={14} className="inline mr-1" /> Administration</Link>}
+              <Link href="/profil" className={`nav-link ${location === '/profil' ? 'active' : ''}`}>Mon profil</Link>
+              <MessageNavigation />
+              {role === 'admin' && <Link href="/admin" className={`nav-link ${location === '/admin' || location === '/moderation' ? 'active' : ''}`}><ShieldCheck size={14} className="inline mr-1" /> Administration</Link>}
               <span className="auth-header-email" title={user.email}>{user.email}</span>
               <button className="btn btn-light auth-header-button" type="button" onClick={signOut} aria-label="Se déconnecter" title="Se déconnecter">
                 <LogOut size={15} /><span className="max-sm:hidden">Déconnexion</span>
@@ -176,15 +205,22 @@ function ListingCard({ property, index = 0 }: { property: Property; index?: numb
 }
 
 function HomePage() {
+  const [heroSlide, setHeroSlide] = useState<{ current: number; previous: number | null }>({
+    current: 0,
+    previous: null,
+  });
   const [searchDraft, setSearchDraft] = useState('');
   const [search, setSearch] = useState('');
   const [transaction, setTransaction] = useState<'all' | TransactionType>('all');
   const [category, setCategory] = useState<'all' | PropertyCategory>('all');
   const [neighborhood, setNeighborhood] = useState('all');
   const [coordinates, setCoordinates] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [positionAccuracy, setPositionAccuracy] = useState<number | null>(null);
   const [radiusKm, setRadiusKm] = useState(5);
   const [locating, setLocating] = useState(false);
+  const [followingLocation, setFollowingLocation] = useState(false);
   const [locationMessage, setLocationMessage] = useState('');
+  const positionWatchId = useRef<number | null>(null);
   const params = useMemo(() => ({
     search: search || undefined,
     transactionType: transaction === 'all' ? undefined : transaction,
@@ -197,7 +233,48 @@ function HomePage() {
   const propertiesQuery = useListProperties(params, { query: { queryKey: getListPropertiesQueryKey(params) } });
   const summaryQuery = useGetDashboardSummary({ query: { queryKey: getGetDashboardSummaryQueryKey() } });
   const properties = propertiesQuery.data ?? [];
+  const mapProperties: MapProperty[] = properties.map(({ id, title, neighborhood, address, latitude, longitude }) => ({
+    id,
+    title,
+    neighborhood,
+    address,
+    latitude,
+    longitude,
+  }));
   const neighborhoods = summaryQuery.data?.neighborhoods ?? [];
+  useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const intervalId = window.setInterval(() => {
+      setHeroSlide(({ current }) => ({
+        current: (current + 1) % homeHeroImages.length,
+        previous: current,
+      }));
+    }, 6500);
+    return () => window.clearInterval(intervalId);
+  }, []);
+  useEffect(() => {
+    if (heroSlide.previous === null) return;
+    const timeoutId = window.setTimeout(() => {
+      setHeroSlide(current => ({ ...current, previous: null }));
+    }, 1400);
+    return () => window.clearTimeout(timeoutId);
+  }, [heroSlide.current, heroSlide.previous]);
+  useEffect(() => () => {
+    if (positionWatchId.current !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(positionWatchId.current);
+    }
+  }, []);
+  const stopFollowingLocation = () => {
+    if (positionWatchId.current !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(positionWatchId.current);
+      positionWatchId.current = null;
+    }
+    setFollowingLocation(false);
+    setLocating(false);
+    setCoordinates(null);
+    setPositionAccuracy(null);
+    setLocationMessage('Suivi de la position arrêté.');
+  };
   const locateNearby = () => {
     if (!navigator.geolocation) {
       setLocationMessage('La géolocalisation n’est pas disponible sur cet appareil.');
@@ -205,23 +282,32 @@ function HomePage() {
     }
     setLocating(true);
     setLocationMessage('');
-    navigator.geolocation.getCurrentPosition(
+    positionWatchId.current = navigator.geolocation.watchPosition(
       (position) => {
         setCoordinates({
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
         });
+        setPositionAccuracy(position.coords.accuracy);
         setLocating(false);
+        setFollowingLocation(true);
       },
       (error) => {
+        if (positionWatchId.current !== null) {
+          navigator.geolocation.clearWatch(positionWatchId.current);
+          positionWatchId.current = null;
+        }
         setLocating(false);
+        setFollowingLocation(false);
+        setCoordinates(null);
+        setPositionAccuracy(null);
         setLocationMessage(
           error.code === error.PERMISSION_DENIED
             ? 'Autorisez la position dans votre navigateur pour trouver les biens proches.'
             : 'Impossible de déterminer votre position. Réessayez ou choisissez un quartier.',
         );
       },
-      { enableHighAccuracy: false, maximumAge: 60000, timeout: 12000 },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
     );
   };
   const submitSearch = (event: FormEvent<HTMLFormElement>) => {
@@ -230,27 +316,46 @@ function HomePage() {
   };
   return (
     <>
-      <section className="hero">
+      <section className="hero app-home-hero">
+        <div className="hero-background" aria-hidden="true">
+          {heroSlide.previous !== null && (
+            <img className="hero-background-image" src={homeHeroImages[heroSlide.previous]} alt="" />
+          )}
+          <img className="hero-background-image is-visible" src={homeHeroImages[heroSlide.current]} alt="" />
+        </div>
         <div className="hero-inner">
-          <div className="eyebrow"><Waves size={14} /> L'immobilier à Goma, autrement</div>
-          <h1>L’excellence, la serviabilité et la sécurité dans l’immobilier, c’est nous.</h1>
-          <p>Maisons, terrains et espaces de vie — trouvez votre prochain lieu, au rythme des quartiers de Goma.</p>
+          <h1>Découvrez des biens sûrs et à un bon prix</h1>
+          <p>Explorez des maisons, appartements et terrains à Goma.</p>
           <form className="hero-search" onSubmit={submitSearch}>
             <Search size={18} className="ml-3 text-black" />
             <input aria-label="Rechercher une annonce ou un quartier" data-testid="input-recherche" value={searchDraft} onChange={e => setSearchDraft(e.target.value)} placeholder="Quartier, adresse, type de bien…" />
-            <button className="btn btn-primary" type="submit" data-testid="button-rechercher">Explorer <ArrowRight size={15} /></button>
+            <button className="btn btn-primary" type="submit" data-testid="button-rechercher">Rechercher <ArrowRight size={15} /></button>
           </form>
-          <div className="summary-strip" data-testid="summary-annonces">
-            <div className="summary-item"><strong>{summaryQuery.data?.totalListings ?? '—'}</strong><span>annonces actives</span></div>
-            <div className="summary-item"><strong>{summaryQuery.data?.saleListings ?? '—'}</strong><span>à vendre</span></div>
-            <div className="summary-item"><strong>{summaryQuery.data?.rentListings ?? '—'}</strong><span>à louer</span></div>
-            <div className="summary-item"><strong>{summaryQuery.data?.landListings ?? '—'}</strong><span>terrains</span></div>
+          <div className="home-categories" aria-label="Catégories de biens">
+            {([
+              ['all', 'Tout', Compass],
+              ['house', 'Maison', House],
+              ['apartment', 'Appartement', Building2],
+              ['land', 'Terrain', LandPlot],
+              ['commercial', 'Local', Building2],
+            ] as const).map(([value, label, Icon]) => (
+              <button
+                className={`home-category ${category === value ? 'active' : ''}`}
+                key={value}
+                type="button"
+                aria-pressed={category === value}
+                onClick={() => setCategory(value)}
+              >
+                <span><Icon size={19} strokeWidth={1.8} /></span>
+                {label}
+              </button>
+            ))}
           </div>
         </div>
       </section>
-      <main className="container-wide main-content">
+      <main className="container-wide main-content app-home-content">
         <div className="section-head">
-          <div><div className="eyebrow text-black">Le marché de proximité</div><h2>Les annonces du moment</h2></div>
+          <div><div className="eyebrow text-black">Sélection pour vous</div><h2>Biens recommandés</h2></div>
           <span className="status-note"><span className="status-dot" /> {propertiesQuery.isLoading ? 'Mise à jour des annonces…' : `${properties.length} résultat${properties.length > 1 ? 's' : ''}`}</span>
         </div>
         <div className="listing-layout">
@@ -287,13 +392,13 @@ function HomePage() {
               <button
                 type="button"
                 className="btn btn-light location-button"
-                onClick={coordinates ? () => { setCoordinates(null); setLocationMessage(''); } : locateNearby}
+                onClick={followingLocation || coordinates ? stopFollowingLocation : locateNearby}
                 disabled={locating}
-                aria-label={coordinates ? 'Désactiver la recherche autour de moi' : 'Chercher les biens autour de moi'}
+                aria-label={followingLocation || coordinates ? 'Arrêter le suivi de ma position' : 'Suivre ma position et chercher les biens proches'}
                 data-testid="button-autour-de-moi"
               >
-                <MapPin size={15} />
-                {locating ? 'Localisation…' : coordinates ? 'Position activée' : 'Autour de moi'}
+                <LocateFixed size={15} />
+                {locating ? 'Localisation…' : followingLocation ? 'Arrêter le suivi' : coordinates ? 'Suivre à nouveau' : 'Suivre ma position'}
               </button>
               {coordinates && (
                 <label className="geo-radius-label">
@@ -307,14 +412,32 @@ function HomePage() {
                 </label>
               )}
               {locationMessage && <p className="geo-message" role="status">{locationMessage}</p>}
-              {coordinates && <p className="geo-message" role="status">Annonces dans un rayon de {radiusKm} km de votre position.</p>}
+              {coordinates && <p className="geo-message" role="status">Position suivie · précision GPS ±{Math.round(positionAccuracy ?? 0)} m · annonces dans un rayon de {radiusKm} km.</p>}
             </div>
           </aside>
-          <div className="cards-grid" aria-live="polite">
-            {propertiesQuery.isLoading && Array.from({ length: 4 }, (_, i) => <div className="property-card" key={i}><div className="property-image skeleton" /><div className="property-body"><div className="h-5 w-1/3 skeleton rounded" /><div className="h-5 w-3/4 skeleton rounded mt-3" /><div className="h-3 w-1/2 skeleton rounded mt-3" /></div></div>)}
-            {propertiesQuery.isError && <div className="empty-state"><CircleAlert size={28} /><h3>Les annonces ne répondent pas</h3><p>Impossible de charger le marché pour le moment.</p><button className="btn btn-light mt-3" onClick={() => propertiesQuery.refetch()} data-testid="button-reessayer">Réessayer</button></div>}
-            {!propertiesQuery.isLoading && !propertiesQuery.isError && properties.map((property, i) => <ListingCard key={property.id} property={property} index={i} />)}
-            {!propertiesQuery.isLoading && !propertiesQuery.isError && properties.length === 0 && <div className="empty-state"><Compass size={30} /><h3>Aucune annonce dans cette sélection</h3><p>Essayez un autre quartier ou élargissez vos critères.</p><button className="btn btn-light mt-3" onClick={() => { setSearch(''); setSearchDraft(''); setTransaction('all'); setCategory('all'); setNeighborhood('all'); setCoordinates(null); setRadiusKm(5); setLocationMessage(''); }} data-testid="button-effacer-filtres">Effacer les filtres</button></div>}
+          <div className="listing-results">
+            <div className="cards-grid" aria-live="polite">
+              {propertiesQuery.isLoading && Array.from({ length: 4 }, (_, i) => <div className="property-card" key={i}><div className="property-image skeleton" /><div className="property-body"><div className="h-5 w-1/3 skeleton rounded" /><div className="h-5 w-3/4 skeleton rounded mt-3" /><div className="h-3 w-1/2 skeleton rounded mt-3" /></div></div>)}
+              {propertiesQuery.isError && <div className="empty-state"><CircleAlert size={28} /><h3>Les annonces ne répondent pas</h3><p>Impossible de charger le marché pour le moment.</p><button className="btn btn-light mt-3" onClick={() => propertiesQuery.refetch()} data-testid="button-reessayer">Réessayer</button></div>}
+              {!propertiesQuery.isLoading && !propertiesQuery.isError && properties.map((property, i) => <ListingCard key={property.id} property={property} index={i} />)}
+              {!propertiesQuery.isLoading && !propertiesQuery.isError && properties.length === 0 && <div className="empty-state"><Compass size={30} /><h3>Aucune annonce dans cette sélection</h3><p>Essayez un autre quartier ou élargissez vos critères.</p><button className="btn btn-light mt-3" onClick={() => { setSearch(''); setSearchDraft(''); setTransaction('all'); setCategory('all'); setNeighborhood('all'); stopFollowingLocation(); setRadiusKm(5); setLocationMessage(''); }} data-testid="button-effacer-filtres">Effacer les filtres</button></div>}
+            </div>
+            {properties.length > 0 && (
+              <section className="listing-map-section" aria-label="Localisation des annonces">
+                <div className="listing-map-heading">
+                  <div><h3>Localisation des biens</h3><p>Consultez les annonces et votre position directement sur la carte.</p></div>
+                </div>
+                <Suspense fallback={<div className="property-map map-loading" role="status">Chargement de la carte…</div>}>
+                  <PropertyMap
+                    properties={mapProperties}
+                    userLocation={coordinates ?? undefined}
+                    userAccuracy={positionAccuracy ?? undefined}
+                    followUser={followingLocation}
+                    height={390}
+                  />
+                </Suspense>
+              </section>
+            )}
           </div>
         </div>
         <section className="promo-band">
@@ -328,6 +451,8 @@ function HomePage() {
 
 function DetailRoute() {
   const [, params] = useRoute('/annonce/:id');
+  const [, navigate] = useLocation();
+  const { user } = useAuth();
   const propertyId = Number(params?.id);
   const propertyQuery = useGetProperty(propertyId, { query: { enabled: Number.isFinite(propertyId) && propertyId > 0, queryKey: getGetPropertyQueryKey(propertyId) } });
   const inquiry = useCreateInquiry();
@@ -336,14 +461,55 @@ function DetailRoute() {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [message, setMessage] = useState('');
+  const [sending, setSending] = useState(false);
   const submitInquiry = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setFormError('');
+    if (property?.isDemo) {
+      try {
+        await inquiry.mutateAsync({
+          data: { propertyId, name: name.trim(), phone: phone.trim(), message: message.trim() },
+        });
+        setSent(true);
+      } catch (sendError) {
+        console.error('La demande de démonstration a échoué.', sendError);
+        setFormError(`Votre demande n’a pas pu être enregistrée. ${sendError instanceof Error ? sendError.message : 'Veuillez réessayer.'}`);
+      }
+      return;
+    }
+    if (!user) {
+      navigate('/connexion');
+      return;
+    }
+    if (!supabase) {
+      setFormError('La messagerie nécessite une connexion à Supabase.');
+      return;
+    }
+    if (property?.isDemo) {
+      setFormError('Cette annonce de démonstration ne permet pas de démarrer une conversation.');
+      return;
+    }
+    if (property?.ownerId === user.id) {
+      setFormError('Vous ne pouvez pas démarrer une conversation avec vous-même.');
+      return;
+    }
+    setSending(true);
     try {
-      await inquiry.mutateAsync({ data: { propertyId, name: name.trim(), phone: phone.trim(), message: message.trim() } });
-      setSent(true);
-    } catch {
-      setFormError('Votre demande n’a pas pu être envoyée. Veuillez réessayer.');
+      const { data, error } = await supabase.rpc('create_property_conversation', {
+        p_property_id: propertyId,
+        p_message: message.trim(),
+      });
+      if (error) throw error;
+      const conversationId = Number(data);
+      if (!Number.isSafeInteger(conversationId) || conversationId < 1) {
+        throw new Error('La conversation a été créée sans identifiant valide.');
+      }
+      navigate(`/messagerie/${conversationId}`);
+    } catch (sendError) {
+      console.error('La demande de mise en relation a échoué.', sendError);
+      setFormError(`Votre demande n’a pas pu être envoyée. ${sendError instanceof Error ? sendError.message : 'Veuillez réessayer.'}`);
+    } finally {
+      setSending(false);
     }
   };
   const property = propertyQuery.data;
@@ -372,6 +538,37 @@ function DetailRoute() {
           ) : <div className="image-placeholder"><Waves size={38} /></div>}
         </div>
       </div>
+      <section className="detail-map-section" aria-labelledby="detail-map-title">
+        <div className="detail-map-heading">
+          <div>
+            <div className="eyebrow text-black">Carte interactive</div>
+            <h2 id="detail-map-title">Localisation du bien</h2>
+            <p>{property.neighborhood}{property.address ? ` · ${property.address}` : ''}</p>
+            {isWithinGoma(property.latitude, property.longitude)
+              ? <p>Coordonnées : {property.latitude.toFixed(6)}, {property.longitude.toFixed(6)}</p>
+              : (
+                <p className="error-message" role="alert">
+                  Les coordonnées enregistrées sont hors de la zone de Goma. Le repère est masqué jusqu’à correction de l’annonce.
+                  {property.ownerId === user?.id && <> <Link href={`/modifier/${property.id}`} className="inline-link">Corriger le repère</Link></>}
+                </p>
+              )}
+          </div>
+        </div>
+        <Suspense fallback={<div className="property-map map-loading" role="status">Chargement de la carte…</div>}>
+          <PropertyMap
+            properties={[{
+              id: property.id,
+              title: property.title,
+              neighborhood: property.neighborhood,
+              address: property.address,
+              latitude: property.latitude,
+              longitude: property.longitude,
+            }]}
+            center={{ latitude: property.latitude, longitude: property.longitude }}
+            height={360}
+          />
+        </Suspense>
+      </section>
       <div className="detail-content">
         <section className="detail-description">
           <div className="flex items-end justify-between gap-4"><h2>À propos de ce bien</h2><span className="status-note"><MapPin size={13} /> Goma, RDC</span></div>
@@ -381,6 +578,10 @@ function DetailRoute() {
             <div className="feature">Chambres<strong>{property.bedrooms ?? 'Non précisé'}</strong></div>
             <div className="feature">Salles de bain<strong>{property.bathrooms ?? 'Non précisé'}</strong></div>
           </div>
+          <div className="document-status-note" data-testid="annonce-statut-documents">
+            <BadgeCheck size={17} />
+            <span>Documents du bien<strong>{property.documentStatus ? documentStatusLabels[property.documentStatus] : 'Statut non renseigné'}</strong><small>Statut déclaré par l’annonceur, non vérifié par Goma Immo.</small></span>
+          </div>
           <h2>Description</h2><p>{property.description}</p>
           <div className="notice mt-7"><strong>À savoir</strong><br />Les informations de cette annonce sont fournies par son auteur. Vérifiez les détails, les documents et les conditions sur place avant toute décision.</div>
           {property.isDemo && <p className="status-note mt-5"><ShieldAlert size={15} /> Annonce de démonstration : les informations et coordonnées peuvent être fictives.</p>}
@@ -388,25 +589,47 @@ function DetailRoute() {
         <aside className="contact-card">
           <div className="property-price">{formatUsd(property.priceUsd)} <small>{property.transactionType === 'rent' ? '/ mois' : ''}</small></div>
           <div className="property-location mt-2"><MapPin size={13} /> {property.neighborhood}</div>
-          <h3>Contacter l’annonceur</h3><p className="contact-person">Réponse directe auprès de {property.contactName}</p>
-           {sent ? <div className="success-box" data-testid="success-demande"><Check size={17} className="inline mr-2" />Votre demande a été enregistrée. La mise en relation automatique n’est pas encore activée.</div> : (
+          <h3>{property.transactionType === 'sale' ? 'Vous souhaitez acheter ce bien ?' : 'Vous souhaitez louer ce bien ?'}</h3>
+          <p className="contact-person">Échangez directement avec {property.contactName} au sujet de cette annonce.</p>
+          {property.isDemo && sent ? (
+            <div className="success-box" data-testid="success-demande"><ShieldAlert size={16} className="inline mr-2" />Demande enregistrée pour la démonstration locale ; elle n’est pas transmise à un propriétaire.</div>
+          ) : property.isDemo ? (
             <form onSubmit={submitInquiry}>
               <div className="field"><label htmlFor="contact-name">Votre nom</label><input id="contact-name" className="field-input" value={name} onChange={e => setName(e.target.value)} required minLength={2} data-testid="input-contact-nom" /></div>
               <div className="field"><label htmlFor="contact-phone">Téléphone</label><input id="contact-phone" className="field-input" type="tel" value={phone} onChange={e => setPhone(e.target.value)} required minLength={7} placeholder="+243…" data-testid="input-contact-telephone" /></div>
               <div className="field"><label htmlFor="contact-message">Votre message</label><textarea id="contact-message" className="field-textarea" value={message} onChange={e => setMessage(e.target.value)} required minLength={5} maxLength={1000} placeholder="Bonjour, je souhaite en savoir plus…" data-testid="input-contact-message" /></div>
               {formError && <p className="error-message" role="alert">{formError}</p>}
-              <button className="btn btn-primary" type="submit" disabled={inquiry.isPending} data-testid="button-envoyer-demande">{inquiry.isPending ? 'Envoi en cours…' : 'Envoyer une demande'} <Send size={15} /></button>
+              <button className="btn btn-primary" type="submit" disabled={inquiry.isPending} data-testid="button-envoyer-demande">{inquiry.isPending ? 'Enregistrement…' : `${property.transactionType === 'sale' ? 'Acheter' : 'Louer'} ce bien`} <Send size={15} /></button>
+            </form>
+          ) : !user ? (
+            <Link href="/connexion" className="btn btn-primary" data-testid="button-envoyer-demande">
+              Se connecter pour {property.transactionType === 'sale' ? 'acheter' : 'louer'} <ArrowRight size={15} />
+            </Link>
+          ) : !supabase ? (
+            <p className="notice" role="status">La messagerie nécessite une connexion à Supabase.</p>
+          ) : !property.ownerId ? (
+            <p className="notice" role="status">Cette annonce historique n’est pas associée à un compte propriétaire dans la messagerie. Utilisez les coordonnées affichées pour contacter l’annonceur.</p>
+          ) : property.ownerId === user.id ? (
+            <p className="notice" role="status">Vous êtes propriétaire de cette annonce.</p>
+          ) : (
+            <form onSubmit={submitInquiry}>
+              <div className="field">
+                <label htmlFor="contact-message">Votre message à l’annonceur</label>
+                <textarea id="contact-message" className="field-textarea" value={message} onChange={e => setMessage(e.target.value)} required minLength={1} maxLength={2000} placeholder={property.transactionType === 'sale' ? 'Bonjour, je souhaite acheter ce bien…' : 'Bonjour, je souhaite louer ce bien…'} data-testid="input-contact-message" />
+              </div>
+              {formError && <p className="error-message" role="alert">{formError}</p>}
+              <button className="btn btn-primary" type="submit" disabled={sending} data-testid="button-envoyer-demande">
+                {sending ? 'Envoi en cours…' : property.transactionType === 'sale' ? 'Contacter pour acheter' : 'Contacter pour louer'} <Send size={15} />
+              </button>
             </form>
           )}
-          {!property.isDemo && <a className="btn btn-light" href={`tel:${property.contactPhone}`} data-testid="link-appeler">Appeler {property.contactName}</a>}
-          {property.isDemo && <p className="status-note mt-3"><ShieldAlert size={14} /> Les demandes et coordonnées de cette annonce sont réservées à la démonstration.</p>}
+          {!property.isDemo && !user && <p className="status-note mt-3">Connectez-vous pour contacter l’annonceur dans la messagerie sécurisée.</p>}
+          {!property.isDemo && <a className="btn btn-light" href={`tel:${property.contactPhone}`} data-testid="link-appeler"><Phone size={15} /> Appeler {property.contactName}</a>}
         </aside>
       </div>
     </main>
   );
 }
-
-const defaultCoord = { latitude: -1.6792, longitude: 29.2228 };
 
 function EstimationPage() {
   const estimate = useEstimatePropertyValue();
@@ -421,20 +644,24 @@ function EstimationPage() {
       transactionType: form.get('transactionType') as TransactionType,
       neighborhood: String(form.get('neighborhood')).trim(),
       areaSqm: Number(form.get('areaSqm')),
-      latitude: Number(form.get('latitude') || defaultCoord.latitude),
-      longitude: Number(form.get('longitude') || defaultCoord.longitude),
       bedrooms: form.get('bedrooms') ? Number(form.get('bedrooms')) : null,
       bathrooms: form.get('bathrooms') ? Number(form.get('bathrooms')) : null,
     };
     try { setResult(await estimate.mutateAsync({ data: input })); }
-    catch { setError('L’estimation est momentanément indisponible. Vérifiez les informations puis réessayez.'); }
+    catch (caught) {
+      setError(caught instanceof InsufficientComparableDataError
+        ? caught.message
+        : caught instanceof Error
+          ? caught.message
+          : 'L’estimation est momentanément indisponible. Vérifiez les informations puis réessayez.');
+    }
   };
   return (
     <main className="container-wide">
       <section className="page-intro">
         <div className="eyebrow"><Sparkles size={14} /> Repère indicatif</div>
         <h1>Une première fourchette.<br />Pas une promesse.</h1>
-        <p>Renseignez les caractéristiques du bien pour obtenir une indication de prix en USD. Le résultat est expérimental et ne constitue pas une expertise immobilière.</p>
+        <p>Renseignez les caractéristiques du bien pour obtenir une fourchette calculée à partir des annonces comparables publiées et approuvées sur Goma Immo. Le résultat ne constitue pas une expertise immobilière.</p>
       </section>
       <div className="form-layout">
         <section className="form-panel">
@@ -448,13 +675,6 @@ function EstimationPage() {
               <div className="field"><label htmlFor="val-bedrooms">Chambres</label><input id="val-bedrooms" className="field-input" name="bedrooms" type="number" min="0" placeholder="Facultatif" /></div>
               <div className="field"><label htmlFor="val-bathrooms">Salles de bain</label><input id="val-bathrooms" className="field-input" name="bathrooms" type="number" min="0" placeholder="Facultatif" /></div>
             </div>
-            <details className="mb-5">
-              <summary className="cursor-pointer text-[12px] font-semibold text-black">Préciser la position (facultatif)</summary>
-              <div className="form-grid mt-4">
-                <div className="field"><label htmlFor="val-lat">Latitude</label><input id="val-lat" name="latitude" className="field-input" type="number" step="any" placeholder="-1.6792" /></div>
-                <div className="field"><label htmlFor="val-lng">Longitude</label><input id="val-lng" name="longitude" className="field-input" type="number" step="any" placeholder="29.2228" /></div>
-              </div>
-            </details>
             <button type="submit" className="btn btn-primary" disabled={estimate.isPending} data-testid="button-calculer-estimation">{estimate.isPending ? 'Calcul en cours…' : 'Afficher la fourchette'} <ArrowRight size={15} /></button>
             {error && <p className="error-message" role="alert">{error}</p>}
           </form>
@@ -462,16 +682,17 @@ function EstimationPage() {
             <div className="eyebrow text-black">Indication de prix · USD</div>
             <strong>{formatUsd(result.midpointUsd)}</strong>
             <div className="range"><span>Bas : {formatUsd(result.estimateLowUsd)}</span><span>Haut : {formatUsd(result.estimateHighUsd)}</span></div>
-            <p>Fourchette indicative : {formatUsd(result.estimateLowUsd)} à {formatUsd(result.estimateHighUsd)}. Comparables : {result.comparableCount}. Niveau : {result.confidence === 'low' ? 'faible' : 'indicatif'}.</p>
+            <p>Fourchette indicative : {formatUsd(result.estimateLowUsd)} à {formatUsd(result.estimateHighUsd)}. Comparables : {result.comparableCount}. Niveau : {result.confidence === 'low' ? 'faible' : result.confidence === 'medium' ? 'moyen' : 'élevé'}.</p>
             <p><strong className="text-black">Méthode :</strong> {result.method}</p>
+            {result.aiCommentary && <p><strong className="text-black">Analyse IA Groq :</strong> {result.aiCommentary}</p>}
             <p className="mb-0"><strong className="text-black">Limites :</strong> {result.disclaimer}</p>
           </div>}
         </section>
         <aside className="form-aside">
           <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-full bg-[#e5e5e5] text-black"><ShieldAlert size={19} /></div>
           <h3>Un repère, jamais une valeur certifiée.</h3>
-          <p>Cette estimation est un prototype exploratoire. Elle ne provient pas d’un modèle d’apprentissage automatique validé ni d’une expertise du bien.</p>
-          <ul><li>Les données disponibles peuvent être limitées ou incomplètes.</li><li>L’état, les titres, l’accès et la négociation ne sont pas évalués.</li><li>Faites vérifier le bien localement avant toute décision.</li></ul>
+          <p>La base KNN compare le bien aux annonces publiées et approuvées. Si Groq est activé pour un compte connecté, son ajustement reste limité à ±10 % de cette base; l’IA n’invente pas de comparables.</p>
+          <ul><li>La fiabilité dépend du nombre et de la qualité des annonces comparables.</li><li>L’état, les titres, l’accès et la négociation ne sont pas évalués.</li><li>Faites vérifier le bien localement avant toute décision.</li></ul>
           <div className="notice mt-5">La fourchette est affichée en dollars américains (USD) et ne garantit pas le prix de vente ou de location.</div>
         </aside>
       </div>
@@ -549,6 +770,9 @@ function mapManagedProperty(row: Record<string, unknown>, media: PropertyMedia[]
     contactName: String(row.contact_name),
     contactPhone: String(row.contact_phone),
     isDemo: Boolean(row.is_demo),
+    documentStatus: row.document_status === 'complete_certified' || row.document_status === 'partially_available'
+      ? row.document_status
+      : null,
     media,
     moderationStatus: row.moderation_status as ManagedProperty['moderationStatus'],
     moderationNote: typeof row.moderation_note === 'string' ? row.moderation_note : null,
@@ -576,7 +800,7 @@ async function uploadPropertyMedia(propertyId: number, userId: string, files: Fi
   try {
     for (const file of files) {
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `${userId}/${propertyId}/${crypto.randomUUID()}-${safeName}`;
+      const path = `${userId}/${propertyId}/${createUuid()}-${safeName}`;
       const { error } = await supabase.storage
         .from('property-media')
         .upload(path, file, { contentType: file.type, upsert: false });
@@ -617,45 +841,442 @@ async function deletePropertyMedia(propertyId: number, media: PropertyMedia[]) {
   if (error) throw error;
 }
 
+interface NeighborhoodOption {
+  id: number;
+  name: string;
+  communeId: number;
+  commune: string;
+}
+
+interface AvenueOption {
+  id: number;
+  name: string;
+  neighborhoodId: number;
+}
+
+interface GeocodedLocation {
+  latitude: number;
+  longitude: number;
+  label: string;
+  approximate: boolean;
+  manuallySelected?: boolean;
+  deviceLocation?: boolean;
+  accuracy?: number;
+}
+
+const pendingGeocodes = new Map<string, Promise<GeocodedLocation>>();
+
+class LocationNotFoundError extends Error {}
+
+function buildPropertyLocationQuery(
+  address: string,
+  avenue: string,
+  neighborhood: string,
+  commune: string,
+) {
+  return [
+    address.trim(),
+    avenue ? `Avenue ${avenue}` : '',
+    neighborhood.trim(),
+    commune.trim(),
+    'Goma',
+    'Nord-Kivu',
+    'République démocratique du Congo',
+  ].filter(Boolean).join(', ');
+}
+
+function buildNeighborhoodLocationQuery(neighborhood: string, commune: string) {
+  return [neighborhood.trim(), commune.trim(), 'Goma', 'Nord-Kivu', 'République démocratique du Congo']
+    .filter(Boolean)
+    .join(', ');
+}
+
+function buildDescriptionLocationQuery(
+  description: string,
+  avenue: string,
+  neighborhood: string,
+  commune: string,
+) {
+  const locationClue = description
+    .split(/[;,\n.!?]/)
+    .map((part) => part.trim())
+    .find((part) => /avenue|route|rue|boulevard|quartier|près|proche|côté|cote|face|derrière|derriere|croisement|intersection|rond[- ]point|marché|marche|école|ecole|église|eglise|hôpital|hopital|station|université|universite|port|lac/i.test(part))
+    ?.slice(0, 160);
+  if (!locationClue) return '';
+
+  return [
+    locationClue,
+    avenue ? `Avenue ${avenue}` : '',
+    neighborhood.trim(),
+    commune.trim(),
+    'Goma',
+    'Nord-Kivu',
+    'République démocratique du Congo',
+  ].filter(Boolean).join(', ');
+}
+
+function geocodePropertyLocation(
+  query: string,
+  neighborhoodQuery: string,
+  descriptionQuery: string,
+): Promise<GeocodedLocation> {
+  const cacheKey = `${query}\n${descriptionQuery}\n${neighborhoodQuery}`;
+  const pendingRequest = pendingGeocodes.get(cacheKey);
+  if (pendingRequest) return pendingRequest;
+
+  const findLocation = async (locationQuery: string): Promise<GeocodedLocation> => {
+    const parameters = new URLSearchParams({
+      format: 'jsonv2',
+      limit: '5',
+      addressdetails: '1',
+      countrycodes: 'cd',
+      viewbox: '29.05,-1.5,29.35,-1.8',
+      bounded: '1',
+      'accept-language': 'fr',
+      q: locationQuery,
+    });
+    const response = await fetch(`https://nominatim.openstreetmap.org/search?${parameters}`);
+    if (!response.ok) {
+      throw new Error(`Le service cartographique a répondu avec le statut ${response.status}.`);
+    }
+    const results: unknown = await response.json();
+    if (!Array.isArray(results) || results.length === 0) {
+      throw new LocationNotFoundError('Aucun emplacement n’a été trouvé.');
+    }
+    const matches = results
+      .filter((match): match is Record<string, unknown> => typeof match === 'object' && match !== null)
+      .map((match) => ({
+        record: match,
+        latitude: Number(match.lat),
+        longitude: Number(match.lon),
+      }))
+      .filter(({ latitude, longitude }) => isWithinGoma(latitude, longitude));
+    if (matches.length === 0) {
+      throw new Error('L’emplacement trouvé ne se situe pas dans la région de Goma.');
+    }
+    const preciseAddressTypes = new Set(['house', 'house_number', 'building', 'entrance']);
+    const preciseMatch = matches.find(({ record }) =>
+      typeof record.addresstype === 'string' && preciseAddressTypes.has(record.addresstype),
+    );
+    const match = preciseMatch ?? matches[0];
+    return {
+      latitude: match.latitude,
+      longitude: match.longitude,
+      label: typeof match.record.display_name === 'string' ? match.record.display_name : locationQuery,
+      approximate: !preciseMatch,
+    };
+  };
+  const request = (async () => {
+    let addressResult: GeocodedLocation | null = null;
+    try {
+      addressResult = await findLocation(query);
+    } catch (error) {
+      if (!(error instanceof LocationNotFoundError)) {
+        throw error;
+      }
+    }
+
+    if (addressResult && !addressResult.approximate) return addressResult;
+
+    if (descriptionQuery && descriptionQuery !== query) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1100));
+      try {
+        const descriptionResult = await findLocation(descriptionQuery);
+        if (!descriptionResult.approximate) return descriptionResult;
+        addressResult = descriptionResult;
+      } catch (error) {
+        if (!(error instanceof LocationNotFoundError)) throw error;
+      }
+    }
+
+    if (addressResult) return addressResult;
+    if (neighborhoodQuery === query || neighborhoodQuery === descriptionQuery) {
+      throw new LocationNotFoundError('Aucun emplacement n’a été trouvé.');
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1100));
+    const neighborhoodLocation = await findLocation(neighborhoodQuery);
+    return { ...neighborhoodLocation, approximate: true };
+  })().finally(() => pendingGeocodes.delete(cacheKey));
+  pendingGeocodes.set(cacheKey, request);
+  return request;
+}
+
 function PublishPage() {
   const createProperty = useCreateProperty();
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, role, roleLoading } = useAuth();
   const [editing, editParams] = useRoute('/modifier/:id');
   const editId = Number(editParams?.id);
   const propertyQuery = useGetProperty(editId, {
     query: { enabled: Boolean(editing && Number.isFinite(editId) && editId > 0) },
   });
   const existingProperty = editing ? propertyQuery.data : undefined;
+  const neighborhoodsQuery = useQuery({
+    queryKey: ['gomaNeighborhoods'],
+    enabled: Boolean(supabase),
+    queryFn: async (): Promise<NeighborhoodOption[]> => {
+      const client = supabase;
+      if (!client) return [];
+      const [neighborhoodsResult, communesResult] = await Promise.all([
+        client.from('neighborhoods').select('id, name, commune_id').order('sort_order'),
+        client.from('communes').select('id, name').order('name'),
+      ]);
+      if (neighborhoodsResult.error) throw neighborhoodsResult.error;
+      if (communesResult.error) throw communesResult.error;
+      const communeNames = new Map(
+        (communesResult.data ?? []).map((commune) => [Number(commune.id), commune.name]),
+      );
+      return (neighborhoodsResult.data ?? []).map((neighborhood) => ({
+        id: Number(neighborhood.id),
+        name: neighborhood.name,
+        communeId: Number(neighborhood.commune_id),
+        commune: communeNames.get(Number(neighborhood.commune_id)) ?? 'Goma',
+      }));
+    },
+  });
+  const neighborhoods = neighborhoodsQuery.data ?? [];
+  const [neighborhood, setNeighborhood] = useState('');
+  const [neighborhoodId, setNeighborhoodId] = useState<number | null>(null);
+  const [avenueId, setAvenueId] = useState<number | null>(null);
+  const [address, setAddress] = useState('');
+  const [description, setDescription] = useState('');
+  const selectedNeighborhood = neighborhoods.find((item) => item.id === neighborhoodId);
+  const avenuesQuery = useQuery({
+    queryKey: ['gomaAvenues', neighborhoodId],
+    enabled: Boolean(supabase && neighborhoodId),
+    queryFn: async (): Promise<AvenueOption[]> => {
+      const client = supabase;
+      if (!client || neighborhoodId === null) return [];
+      const { data, error: avenuesError } = await client
+        .from('avenues')
+        .select('id, name, neighborhood_id')
+        .eq('neighborhood_id', neighborhoodId)
+        .order('name');
+      if (avenuesError) throw avenuesError;
+      return (data ?? []).map((avenue) => ({
+        id: Number(avenue.id),
+        name: avenue.name,
+        neighborhoodId: Number(avenue.neighborhood_id),
+      }));
+    },
+  });
+  const avenues = avenuesQuery.data ?? [];
+  const selectedAvenue = avenues.find((item) => item.id === avenueId);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [documentStatus, setDocumentStatus] = useState<PropertyDocumentStatus | null>(null);
   const [removedMediaIds, setRemovedMediaIds] = useState<string[]>([]);
+  const [geocodedLocation, setGeocodedLocation] = useState<{ query: string; result: GeocodedLocation } | null>(null);
+  const manualSelectionQuery = useRef<string | null>(null);
+  const [locationError, setLocationError] = useState('');
+  const [locating, setLocating] = useState(false);
+  const [deviceLocating, setDeviceLocating] = useState(false);
+  const locationQuery = useMemo(() => {
+    const neighborhoodName = selectedNeighborhood?.name ?? neighborhood;
+    return neighborhoodName.trim()
+      ? buildPropertyLocationQuery(address, selectedAvenue?.name ?? '', neighborhoodName, selectedNeighborhood?.commune ?? '')
+      : '';
+  }, [address, neighborhood, selectedAvenue?.name, selectedNeighborhood?.commune, selectedNeighborhood?.name]);
+  const neighborhoodFallbackQuery = useMemo(
+    () => buildNeighborhoodLocationQuery(
+      selectedNeighborhood?.name ?? neighborhood,
+      selectedNeighborhood?.commune ?? '',
+    ),
+    [neighborhood, selectedNeighborhood?.commune, selectedNeighborhood?.name],
+  );
+  const descriptionLocationQuery = useMemo(
+    () => buildDescriptionLocationQuery(
+      description,
+      selectedAvenue?.name ?? '',
+      selectedNeighborhood?.name ?? neighborhood,
+      selectedNeighborhood?.commune ?? '',
+    ),
+    [description, neighborhood, selectedAvenue?.name, selectedNeighborhood?.commune, selectedNeighborhood?.name],
+  );
+  const locationSearchKey = `${locationQuery}\n${descriptionLocationQuery}`;
+  const selectedCoordinates = geocodedLocation?.query === locationSearchKey
+    ? { latitude: geocodedLocation.result.latitude, longitude: geocodedLocation.result.longitude }
+    : null;
   const retainedMedia = (existingProperty?.media ?? []).filter((item) => !removedMediaIds.includes(item.id));
+  const locatePropertyWithPhone = () => {
+    setLocationError('');
+    if (!window.isSecureContext) {
+      setLocationError('La localisation du téléphone exige un site sécurisé en HTTPS.');
+      return;
+    }
+    if (!navigator.geolocation) {
+      setLocationError('La géolocalisation n’est pas disponible sur cet appareil.');
+      return;
+    }
+
+    setDeviceLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const { latitude, longitude, accuracy } = position.coords;
+        if (!isWithinGoma(latitude, longitude)) {
+          setLocationError('Le GPS indique une position hors de la zone de Goma. Placez-vous sur le bien ou choisissez son point sur la carte.');
+          setDeviceLocating(false);
+          return;
+        }
+
+        manualSelectionQuery.current = locationSearchKey;
+        setGeocodedLocation({
+          query: locationSearchKey,
+          result: {
+            latitude,
+            longitude,
+            label: 'Position GPS du téléphone',
+            approximate: accuracy > 50,
+            deviceLocation: true,
+            accuracy,
+          },
+        });
+        setLocationError('');
+        setDeviceLocating(false);
+      },
+      (error) => {
+        setDeviceLocating(false);
+        setLocationError(
+          error.code === error.PERMISSION_DENIED
+            ? 'Autorisez la localisation dans les réglages du navigateur pour utiliser le GPS.'
+            : error.code === error.POSITION_UNAVAILABLE
+              ? 'Le téléphone ne fournit pas de position GPS. Réessayez dehors ou choisissez le point sur la carte.'
+              : 'La recherche GPS a expiré. Réessayez ou choisissez le point sur la carte.',
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
+    );
+  };
+
+  useEffect(() => {
+    if (!existingProperty) return;
+    setNeighborhood(existingProperty.neighborhood);
+    setAddress(existingProperty.address);
+    setDescription(existingProperty.description);
+    setDocumentStatus(existingProperty.documentStatus ?? null);
+    setNeighborhoodId(existingProperty.neighborhoodId ?? null);
+    setAvenueId(existingProperty.avenueId ?? null);
+  }, [existingProperty]);
+
+  useEffect(() => {
+    if (!existingProperty || neighborhoods.length === 0 || existingProperty.neighborhoodId) return;
+    const matchedNeighborhood = neighborhoods.find(
+      (item) => item.name.localeCompare(existingProperty.neighborhood, undefined, { sensitivity: 'base' }) === 0,
+    );
+    if (matchedNeighborhood) {
+      setNeighborhood(matchedNeighborhood.name);
+      setNeighborhoodId(matchedNeighborhood.id);
+    }
+  }, [existingProperty, neighborhoods]);
+
+  useEffect(() => {
+    let active = true;
+    setLocating(false);
+    if (!locationQuery.trim()) {
+      setLocationError('');
+      return () => { active = false; };
+    }
+    const timer = window.setTimeout(() => {
+      setLocating(true);
+      setLocationError('');
+      void geocodePropertyLocation(locationQuery, neighborhoodFallbackQuery, descriptionLocationQuery)
+        .then((result) => {
+          if (active && manualSelectionQuery.current !== locationSearchKey) {
+            setGeocodedLocation({ query: locationSearchKey, result });
+          }
+        })
+        .catch((geocodeError: unknown) => {
+          if (active && manualSelectionQuery.current !== locationSearchKey) {
+            setLocationError(geocodeError instanceof Error ? geocodeError.message : 'La position n’a pas pu être déterminée.');
+          }
+        })
+        .finally(() => {
+          if (active) setLocating(false);
+        });
+    }, 1200);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [descriptionLocationQuery, locationQuery, locationSearchKey, neighborhoodFallbackQuery]);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    setLocationError('');
     setError('');
     const form = new FormData(event.currentTarget);
     const bedrooms = form.get('bedrooms');
     const bathrooms = form.get('bathrooms');
+    const submittedDocumentStatus = form.get('documentStatus');
+    if (submittedDocumentStatus !== 'complete_certified' && submittedDocumentStatus !== 'partially_available') {
+      setError('Indiquez le statut des documents du bien.');
+      return;
+    }
+    const selectedDocumentStatus: PropertyDocumentStatus = submittedDocumentStatus === 'complete_certified'
+      ? 'complete_certified'
+      : 'partially_available';
+    const neighborhoodName = selectedNeighborhood?.name ?? neighborhood.trim();
+    if (!neighborhoodName) {
+      setError('Sélectionnez un quartier répertorié pour localiser le bien.');
+      return;
+    }
+    const query = buildPropertyLocationQuery(
+      address,
+      selectedAvenue?.name ?? '',
+      neighborhoodName,
+      selectedNeighborhood?.commune ?? '',
+    );
+    const descriptionQuery = buildDescriptionLocationQuery(
+      description,
+      selectedAvenue?.name ?? '',
+      neighborhoodName,
+      selectedNeighborhood?.commune ?? '',
+    );
+    const searchKey = `${query}\n${descriptionQuery}`;
+    const neighborhoodQuery = buildNeighborhoodLocationQuery(
+      neighborhoodName,
+      selectedNeighborhood?.commune ?? '',
+    );
+    if (!query.trim()) {
+      setError('Ajoutez un quartier et un repère pour localiser le bien.');
+      return;
+    }
+    let location: GeocodedLocation;
+    setLocating(true);
+    try {
+      location = geocodedLocation?.query === searchKey
+        ? geocodedLocation.result
+        : await geocodePropertyLocation(query, neighborhoodQuery, descriptionQuery);
+      setGeocodedLocation({ query: searchKey, result: location });
+    } catch (geocodeError) {
+      const message = geocodeError instanceof Error ? geocodeError.message : 'La position n’a pas pu être déterminée.';
+      setLocationError(message);
+      setError(`L’annonce n’a pas été enregistrée. ${message}`);
+      setLocating(false);
+      return;
+    }
+    setLocating(false);
     const data = {
       title: String(form.get('title')).trim(),
       description: String(form.get('description')).trim(),
       category: form.get('category') as PropertyCategory,
       transactionType: form.get('transactionType') as TransactionType,
       priceUsd: Number(form.get('priceUsd')),
-      neighborhood: String(form.get('neighborhood')).trim(),
-      address: String(form.get('address') || '').trim(),
-      latitude: Number(form.get('latitude') || defaultCoord.latitude),
-      longitude: Number(form.get('longitude') || defaultCoord.longitude),
+      neighborhood: neighborhoodName,
+      neighborhoodId: selectedNeighborhood?.id ?? null,
+      avenueId: selectedAvenue?.id ?? null,
+      address: address.trim(),
+      latitude: location.latitude,
+      longitude: location.longitude,
       areaSqm: Number(form.get('areaSqm')),
       bedrooms: bedrooms ? Number(bedrooms) : null,
       bathrooms: bathrooms ? Number(bathrooms) : null,
       imageUrl: String(form.get('imageUrl') || '').trim(),
       contactName: String(form.get('contactName')).trim(),
       contactPhone: String(form.get('contactPhone')).trim(),
+      documentStatus: selectedDocumentStatus,
     };
 
     const mediaError = getMediaValidationError(selectedFiles, retainedMedia.length);
@@ -683,6 +1304,8 @@ function PublishPage() {
               transaction_type: data.transactionType,
               price_usd: data.priceUsd,
               neighborhood: data.neighborhood,
+              neighborhood_id: data.neighborhoodId,
+              avenue_id: data.avenueId,
               address: data.address,
               latitude: data.latitude,
               longitude: data.longitude,
@@ -691,6 +1314,7 @@ function PublishPage() {
               bathrooms: data.bathrooms,
               contact_name: data.contactName,
               contact_phone: data.contactPhone,
+              document_status: data.documentStatus,
               moderation_status: 'pending',
               moderation_note: null,
               status: 'published',
@@ -714,6 +1338,8 @@ function PublishPage() {
               transaction_type: data.transactionType,
               price_usd: data.priceUsd,
               neighborhood: data.neighborhood,
+              neighborhood_id: data.neighborhoodId,
+              avenue_id: data.avenueId,
               address: data.address,
               latitude: data.latitude,
               longitude: data.longitude,
@@ -723,6 +1349,7 @@ function PublishPage() {
               image_url: '',
               contact_name: data.contactName,
               contact_phone: data.contactPhone,
+              document_status: data.documentStatus,
               owner_id: user.id,
               moderation_status: 'pending',
               status: 'published',
@@ -734,7 +1361,24 @@ function PublishPage() {
           propertyId = Number(inserted.id);
         }
 
-        await uploadPropertyMedia(propertyId, user.id, selectedFiles);
+        try {
+          await uploadPropertyMedia(propertyId, user.id, selectedFiles);
+        } catch (mediaError) {
+          if (!editing) {
+            const { data: deleted, error: deleteError } = await supabase
+              .from('properties')
+              .delete()
+              .eq('id', propertyId)
+              .eq('owner_id', user.id)
+              .select('id')
+              .maybeSingle();
+            if (deleteError || !deleted) {
+              const cleanupMessage = deleteError?.message ?? 'L’annonce n’a pas été supprimée.';
+              throw new Error(`L’envoi des médias a échoué et l’annonce créée n’a pas pu être supprimée automatiquement (${cleanupMessage}).`);
+            }
+          }
+          throw mediaError;
+        }
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: getListPropertiesQueryKey() }),
           queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() }),
@@ -802,24 +1446,185 @@ function PublishPage() {
           <h2>Informations sur le bien</h2>
           <form onSubmit={submit}>
             <div className="field"><label htmlFor="pub-title">Titre de l’annonce</label><input id="pub-title" className="field-input" name="title" required minLength={5} maxLength={120} defaultValue={existingProperty?.title} placeholder="Ex. Maison familiale avec cour à Himbi" data-testid="input-annonce-titre" /></div>
-            <div className="field"><label htmlFor="pub-description">Description</label><textarea id="pub-description" className="field-textarea" name="description" required minLength={10} maxLength={2000} defaultValue={existingProperty?.description} placeholder="Décrivez le bien, ses pièces et ses atouts…" data-testid="input-annonce-description" /></div>
+            <div className="field"><label htmlFor="pub-description">Description</label><textarea id="pub-description" className="field-textarea" name="description" required minLength={10} maxLength={2000} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Décrivez le bien, ses pièces et ses atouts…" data-testid="input-annonce-description" /></div>
             <div className="form-grid">
               <div className="field"><label htmlFor="pub-category">Type de bien</label><select id="pub-category" className="field-select" name="category" defaultValue={existingProperty?.category ?? 'house'}><option value="house">Maison</option><option value="apartment">Appartement</option><option value="land">Terrain</option><option value="commercial">Local commercial</option></select></div>
-              <div className="field"><label htmlFor="pub-transaction">Transaction</label><select id="pub-transaction" className="field-select" name="transactionType" defaultValue={existingProperty?.transactionType ?? 'sale'}><option value="sale">Vente</option><option value="rent">Location</option></select></div>
+              <div className="field"><label htmlFor="pub-transaction">Transaction</label><select id="pub-transaction" className="field-select" name="transactionType" defaultValue={existingProperty?.transactionType ?? 'sale'}><option value="sale">Vendre</option><option value="rent">Louer</option></select></div>
               <div className="field"><label htmlFor="pub-price">Prix demandé (USD)</label><input id="pub-price" className="field-input" name="priceUsd" type="number" min="1" step="any" required defaultValue={existingProperty?.priceUsd} placeholder="Ex. 48000" data-testid="input-annonce-prix" /></div>
               <div className="field"><label htmlFor="pub-area">Surface (m²)</label><input id="pub-area" className="field-input" name="areaSqm" type="number" min="1" step="any" required defaultValue={existingProperty?.areaSqm} placeholder="Ex. 140" /></div>
-              <div className="field"><label htmlFor="pub-neighborhood">Quartier</label><input id="pub-neighborhood" className="field-input" name="neighborhood" required minLength={2} defaultValue={existingProperty?.neighborhood} placeholder="Ex. Himbi" data-testid="input-annonce-quartier" /></div>
-              <div className="field"><label htmlFor="pub-address">Adresse ou repère</label><input id="pub-address" className="field-input" name="address" defaultValue={existingProperty?.address} placeholder="Ex. près du rond-point" /></div>
+              <div className="field">
+                <label htmlFor="pub-neighborhood">Quartier</label>
+                {supabase && !neighborhoodsQuery.isError ? (
+                  <select
+                    id="pub-neighborhood"
+                    className="field-select"
+                    value={neighborhoodId ?? ''}
+                    required
+                    disabled={neighborhoodsQuery.isLoading}
+                    onChange={(event) => {
+                      const selected = neighborhoods.find((item) => item.id === Number(event.target.value));
+                      setNeighborhoodId(selected?.id ?? null);
+                      setNeighborhood(selected?.name ?? '');
+                      setAvenueId(null);
+                    }}
+                    data-testid="input-annonce-quartier"
+                  >
+                    <option value="">Choisir un quartier répertorié</option>
+                    {Array.from(new Set(neighborhoods.map((item) => item.commune))).map((commune) => (
+                      <optgroup label={`Commune de ${commune}`} key={commune}>
+                        {neighborhoods.filter((item) => item.commune === commune).map((item) => (
+                          <option value={item.id} key={item.id}>{item.name}</option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="pub-neighborhood"
+                    className="field-input"
+                    name="neighborhood"
+                    value={neighborhood}
+                    onChange={(event) => setNeighborhood(event.target.value)}
+                    required
+                    minLength={2}
+                    placeholder="Ex. Himbi"
+                    data-testid="input-annonce-quartier"
+                  />
+                )}
+                {neighborhoodsQuery.isError && <p className="error-message" role="alert">Impossible de charger les quartiers depuis Supabase. {neighborhoodsQuery.error.message} <button type="button" className="inline-link" onClick={() => void neighborhoodsQuery.refetch()}>Réessayer</button></p>}
+              </div>
+              {supabase && neighborhoodId !== null && (
+                <div className="field">
+                  <label htmlFor="pub-avenue">Avenue répertoriée (facultatif)</label>
+                  <select
+                    id="pub-avenue"
+                    className="field-select"
+                    value={avenueId ?? ''}
+                    disabled={avenuesQuery.isLoading || avenuesQuery.isError}
+                    onChange={(event) => setAvenueId(event.target.value ? Number(event.target.value) : null)}
+                  >
+                    <option value="">Sélectionner une avenue (facultatif)</option>
+                    {avenues.map((avenue) => <option value={avenue.id} key={avenue.id}>{avenue.name}</option>)}
+                  </select>
+                  {avenuesQuery.isError && <p className="error-message" role="alert">Impossible de charger les avenues de ce quartier. {avenuesQuery.error.message} <button type="button" className="inline-link" onClick={() => void avenuesQuery.refetch()}>Réessayer</button></p>}
+                </div>
+              )}
+              <div className="field">
+                <label htmlFor="pub-address">Avenue, adresse ou repère</label>
+                <input
+                  id="pub-address"
+                  className="field-input"
+                  name="address"
+                  value={address}
+                  onChange={(event) => setAddress(event.target.value)}
+                  placeholder="Ex. près du rond-point, avenue Walikale"
+                />
+                <small>Indiquez une adresse détaillée ou un repère proche. Les indications de lieu dans la description servent aussi à la recherche.</small>
+              </div>
               <div className="field"><label htmlFor="pub-bedrooms">Chambres</label><input id="pub-bedrooms" className="field-input" name="bedrooms" type="number" min="0" defaultValue={existingProperty?.bedrooms ?? ''} placeholder="Facultatif" /></div>
               <div className="field"><label htmlFor="pub-bathrooms">Salles de bain</label><input id="pub-bathrooms" className="field-input" name="bathrooms" type="number" min="0" defaultValue={existingProperty?.bathrooms ?? ''} placeholder="Facultatif" /></div>
             </div>
-            <details className="mb-5">
-              <summary className="cursor-pointer text-[12px] font-semibold text-black">Coordonnées géographiques (facultatif)</summary>
-              <div className="form-grid mt-4">
-                <div className="field"><label htmlFor="pub-lat">Latitude</label><input id="pub-lat" name="latitude" className="field-input" type="number" step="any" defaultValue={existingProperty?.latitude} placeholder="-1.6792" /></div>
-                <div className="field"><label htmlFor="pub-lng">Longitude</label><input id="pub-lng" name="longitude" className="field-input" type="number" step="any" defaultValue={existingProperty?.longitude} placeholder="29.2228" /></div>
+            <fieldset className="field document-status-field">
+              <legend>Documents du bien</legend>
+              <small>Déclarez l’état des documents disponibles pour ce bien. Goma Immo ne les certifie pas.</small>
+              <label className="document-status-option">
+                <input
+                  type="radio"
+                  name="documentStatus"
+                  value="complete_certified"
+                  checked={documentStatus === 'complete_certified'}
+                  onChange={() => setDocumentStatus('complete_certified')}
+                  required
+                  data-testid="radio-documents-complets"
+                />
+                <span>Tous les documents sont disponibles et certifiés</span>
+              </label>
+              <label className="document-status-option">
+                <input
+                  type="radio"
+                  name="documentStatus"
+                  value="partially_available"
+                  checked={documentStatus === 'partially_available'}
+                  onChange={() => setDocumentStatus('partially_available')}
+                  required
+                  data-testid="radio-documents-partiels"
+                />
+                <span>Les documents sont disponibles, mais partiellement</span>
+              </label>
+            </fieldset>
+            <section className="location-picker-section" aria-labelledby="pub-location-title">
+              <div className="location-picker-heading">
+                <div><h3 id="pub-location-title">Ajuster le point sur la carte</h3><p>La recherche utilise l’adresse, les repères de la description et le quartier. Cliquez sur la carte ou déplacez le marqueur pour choisir le point exact.</p></div>
+                {!roleLoading && (role === 'client' || role === 'commissioner') && (
+                  <button
+                    className="btn btn-light"
+                    type="button"
+                    onClick={locatePropertyWithPhone}
+                    disabled={deviceLocating}
+                    data-testid="button-localiser-bien-telephone"
+                  >
+                    <LocateFixed size={15} />
+                    {deviceLocating ? 'Recherche GPS…' : 'Localiser avec mon téléphone'}
+                  </button>
+                )}
               </div>
-            </details>
+              <p className="geo-message">Le téléphone doit se trouver sur le bien. Le navigateur vous demandera l’autorisation d’utiliser sa position.</p>
+              <Suspense fallback={<div className="property-map map-loading" role="status">Chargement de la carte…</div>}>
+                <PropertyMap
+                  properties={selectedCoordinates ? [{
+                    id: existingProperty?.id ?? 0,
+                    title: 'Emplacement de l’annonce',
+                    neighborhood: selectedNeighborhood?.name ?? neighborhood,
+                    address,
+                    latitude: selectedCoordinates.latitude,
+                    longitude: selectedCoordinates.longitude,
+                  }] : []}
+                  center={selectedCoordinates ?? { latitude: -1.6792, longitude: 29.2228 }}
+                  locationAccuracy={
+                    geocodedLocation?.query === locationSearchKey && geocodedLocation.result.deviceLocation
+                      ? geocodedLocation.result.accuracy
+                      : undefined
+                  }
+                  editable
+                  onLocationChange={(location) => {
+                    if (!isWithinGoma(location.latitude, location.longitude)) {
+                      setLocationError('Choisissez un point situé dans la zone de Goma.');
+                      return;
+                    }
+                    setLocationError('');
+                    manualSelectionQuery.current = locationSearchKey;
+                    setGeocodedLocation({
+                      query: locationSearchKey,
+                      result: {
+                        ...location,
+                        label: 'Point choisi sur la carte',
+                        approximate: false,
+                        manuallySelected: true,
+                      },
+                    });
+                  }}
+                  height={360}
+                />
+              </Suspense>
+              {deviceLocating && <p className="geo-message" role="status">Recherche de la position GPS du téléphone…</p>}
+              {locating && <p className="geo-message" role="status">Recherche automatique de l’emplacement sur la carte…</p>}
+              {selectedCoordinates && geocodedLocation?.query === locationSearchKey && (
+                <p className="geo-message" role="status">
+                  {geocodedLocation.result.deviceLocation
+                    ? `Position du téléphone · précision GPS ±${Math.round(geocodedLocation.result.accuracy ?? 0)} m${geocodedLocation.result.approximate ? ' — signal imprécis, ajustez le marqueur' : ''}`
+                    : geocodedLocation.result.manuallySelected
+                      ? 'Point choisi sur la carte'
+                      : geocodedLocation.result.approximate
+                        ? 'Résultat cartographique approximatif — ajustez le marqueur si nécessaire'
+                        : 'Adresse trouvée'}
+                  {' · '}
+                  {selectedCoordinates.latitude.toFixed(6)}, {selectedCoordinates.longitude.toFixed(6)}
+                </p>
+              )}
+              {!locating && !selectedCoordinates && !locationError && <p className="geo-message" role="status">Choisissez un quartier, puis indiquez une adresse ou un repère. Vous pourrez corriger le point directement sur la carte.</p>}
+              {locationError && <p className="error-message" role="alert">{locationError}</p>}
+              <p className="geo-message">La recherche cartographique utilise OpenStreetMap ; la précision dépend des adresses répertoriées dans cette région.</p>
+            </section>
             {isSupabaseConfigured ? (
               <>
                 <div className="field">
@@ -929,6 +1734,7 @@ function MyListingsPage() {
               </div>
               <h3>{property.title}</h3>
               <p>{property.neighborhood} · {formatUsd(property.priceUsd)}</p>
+              <p className="status-note mt-2"><BadgeCheck size={14} /> Documents : {property.documentStatus ? documentStatusLabels[property.documentStatus] : 'statut non renseigné'}</p>
               {property.moderationNote && <div className="notice mt-3">Retour de l’administrateur : {property.moderationNote}</div>}
               <div className="managed-actions">
                 <Link href={`/modifier/${property.id}`} className="btn btn-light"><Pencil size={14} /> Modifier</Link>
@@ -1075,7 +1881,8 @@ function ModerationPage() {
   };
 
   if (loading || roleLoading) return <main className="container-wide py-20"><p className="loading-row">Vérification des droits…</p></main>;
-  if (!user || role !== 'admin') return <main className="container-wide py-24"><div className="empty-state"><ShieldAlert size={28} /><h3>Accès réservé</h3><p>Seuls les administrateurs peuvent modérer les annonces.</p><Link href="/" className="btn btn-light mt-3">Retour aux annonces</Link></div></main>;
+  if (!user) return <AuthPage mode="sign-in" redirectTo="/admin" />;
+  if (role !== 'admin') return <main className="container-wide py-24"><div className="empty-state"><ShieldAlert size={28} /><h3>Accès réservé</h3><p>Ce compte n’a pas le rôle administrateur. Demandez à un administrateur du projet Supabase de vous l’attribuer.</p><Link href="/" className="btn btn-light mt-3">Retour aux annonces</Link></div></main>;
 
   return (
     <main className="container-wide admin-page">
@@ -1193,6 +2000,7 @@ function AdminPropertyCard({
         {property.ownerId && <span className="admin-owner-id" title={property.ownerId}>ID : {property.ownerId.slice(0, 8)}…</span>}
       </div>
       <p className="moderation-description">{property.description}</p>
+      <p className="status-note mb-4"><BadgeCheck size={14} /> Documents : {property.documentStatus ? documentStatusLabels[property.documentStatus] : 'statut non renseigné'}</p>
       {property.moderationNote && <div className="notice mb-4">Motif de refus : {property.moderationNote}</div>}
       {property.media?.length ? <div className="media-grid">{property.media.map((media) => <div className="media-preview" key={media.id}><ImageView src={media.url} title={property.title} mediaType={media.mediaType} controls={media.mediaType === 'video'} /><button className="btn btn-light media-remove" type="button" disabled={acting} onClick={() => void onRemoveMedia(property, media)} aria-label="Supprimer ce média"><Trash2 size={14} /></button></div>)}</div> : <div className="notice mb-4">Aucun média n’a été joint.</div>}
       {showDecisions ? (
@@ -1237,11 +2045,17 @@ function Router() {
           <Route path="/" component={HomePage} />
           <Route path="/connexion"><AuthPage mode="sign-in" /></Route>
           <Route path="/inscription"><AuthPage mode="sign-up" /></Route>
+          <Route path="/mot-de-passe-oublie" component={PasswordRecoveryPage} />
+          <Route path="/reinitialiser-mot-de-passe" component={PasswordResetPage} />
+          <Route path="/profil" component={ProfilePage} />
+          <Route path="/messagerie" component={MessagesPage} />
+          <Route path="/messagerie/:id" component={MessagesPage} />
           <Route path="/annonce/:id" component={DetailRoute} />
           <Route path="/estimation" component={EstimationPage} />
           <Route path="/publier" component={PublishPage} />
           <Route path="/modifier/:id" component={PublishPage} />
           <Route path="/mes-annonces" component={MyListingsPage} />
+          <Route path="/admin" component={ModerationPage} />
           <Route path="/moderation" component={ModerationPage} />
           <Route component={NotFoundPage} />
         </Switch>

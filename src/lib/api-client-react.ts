@@ -1,8 +1,10 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { supabase } from '@/lib/supabase';
+import { predictPropertyPrice, selectComparableListings, type MarketListing } from '@/lib/property-price-predictor';
 
 export type PropertyCategory = 'house' | 'apartment' | 'land' | 'commercial';
 export type TransactionType = 'sale' | 'rent';
+export type PropertyDocumentStatus = 'complete_certified' | 'partially_available';
 
 export interface Property {
   id: number;
@@ -12,6 +14,8 @@ export interface Property {
   transactionType: TransactionType;
   priceUsd: number;
   neighborhood: string;
+  neighborhoodId?: number | null;
+  avenueId?: number | null;
   address: string;
   latitude: number;
   longitude: number;
@@ -21,7 +25,9 @@ export interface Property {
   imageUrl: string;
   contactName: string;
   contactPhone: string;
+  ownerId?: string | null;
   isDemo: boolean;
+  documentStatus?: PropertyDocumentStatus | null;
   media?: PropertyMedia[];
 }
 
@@ -38,8 +44,6 @@ export interface ValuationInput {
   transactionType: TransactionType;
   neighborhood: string;
   areaSqm: number;
-  latitude: number;
-  longitude: number;
   bedrooms: number | null;
   bathrooms: number | null;
 }
@@ -52,6 +56,8 @@ export interface ValuationResult {
   confidence: 'low' | 'medium' | 'high';
   method: string;
   disclaimer: string;
+  aiCommentary?: string;
+  aiAdjustmentPercent?: number;
 }
 
 interface ListPropertiesParams {
@@ -75,6 +81,7 @@ interface QueryOptions {
 const propertiesStorageKey = 'goma-immo-demo-properties';
 const inquiriesStorageKey = 'goma-immo-demo-inquiries';
 const demoImage = '/images/goma-listing-home.jpg';
+const groqPricePredictionEnabled = import.meta.env.VITE_PRICE_AI_ENABLED?.trim().toLowerCase() === 'true';
 
 const demoProperties: Property[] = [
   {
@@ -175,7 +182,11 @@ function isProperty(value: unknown): value is Property {
     typeof property.imageUrl === 'string' &&
     typeof property.contactName === 'string' &&
     typeof property.contactPhone === 'string' &&
-    typeof property.isDemo === 'boolean'
+    typeof property.isDemo === 'boolean' &&
+    (property.documentStatus === undefined ||
+      property.documentStatus === null ||
+      property.documentStatus === 'complete_certified' ||
+      property.documentStatus === 'partially_available')
   );
 }
 
@@ -207,8 +218,66 @@ function getDistanceKm(
   return 6371 * 2 * Math.atan2(Math.sqrt(arc), Math.sqrt(1 - arc));
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLocaleLowerCase();
+}
+
+function tokenizeSearchText(value: string): string[] {
+  return normalizeSearchText(value)
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+function isWithinEditDistance(left: string, right: string, maxDistance: number): boolean {
+  if (Math.abs(left.length - right.length) > maxDistance) return false;
+  if (Math.max(left.length, right.length) > 40) return false;
+
+  let previousRow = Array.from({ length: right.length + 1 }, (_, index) => index);
+  let previousPreviousRow: number[] | undefined;
+  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
+    const currentRow = [leftIndex];
+    let rowMinimum = leftIndex;
+    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
+      let distance = Math.min(
+        currentRow[rightIndex - 1] + 1,
+        previousRow[rightIndex] + 1,
+        previousRow[rightIndex - 1] + (left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1),
+      );
+      if (
+        previousPreviousRow &&
+        leftIndex > 1 &&
+        rightIndex > 1 &&
+        left[leftIndex - 1] === right[rightIndex - 2] &&
+        left[leftIndex - 2] === right[rightIndex - 1]
+      ) {
+        distance = Math.min(distance, previousPreviousRow[rightIndex - 2] + 1);
+      }
+      currentRow.push(distance);
+      rowMinimum = Math.min(rowMinimum, distance);
+    }
+    if (rowMinimum > maxDistance) return false;
+    previousPreviousRow = previousRow;
+    previousRow = currentRow;
+  }
+
+  return previousRow[right.length] <= maxDistance;
+}
+
+function searchTokenMatches(queryToken: string, propertyToken: string): boolean {
+  if (propertyToken.includes(queryToken)) return true;
+  if (queryToken.length < 4 || propertyToken.length < 4) return false;
+  const maxDistance = queryToken.length >= 8 ? 2 : 1;
+  return isWithinEditDistance(queryToken, propertyToken, maxDistance);
+}
+
 function filterProperties(properties: Property[], params: ListPropertiesParams = {}): Property[] {
-  const search = params.search?.trim().toLocaleLowerCase();
+  const search = params.search?.trim() ?? '';
+  const searchTerms = tokenizeSearchText(search);
+  if (search && searchTerms.length === 0) return [];
+
   return properties.filter((property) => {
     if (params.transactionType && property.transactionType !== params.transactionType) return false;
     if (params.category && property.category !== params.category) return false;
@@ -216,12 +285,17 @@ function filterProperties(properties: Property[], params: ListPropertiesParams =
       params.neighborhood &&
       normalizeNeighborhoodName(property.neighborhood) !== normalizeNeighborhoodName(params.neighborhood)
     ) return false;
-    if (
-      search &&
-      !`${property.title} ${property.description} ${property.neighborhood} ${property.address}`
-        .toLocaleLowerCase()
-        .includes(search)
-    ) {
+    const neighborhood = normalizeNeighborhoodName(property.neighborhood);
+    const searchableTokens = tokenizeSearchText(
+      `${property.title} ${property.description} ${property.neighborhood} ${neighborhood} ${property.address}`,
+    );
+    if (searchTerms.some((term) => {
+      const canonicalTerm = normalizeSearchText(normalizeNeighborhoodName(term));
+      const termVariants = canonicalTerm === term ? [term] : [term, ...tokenizeSearchText(canonicalTerm)];
+      return !termVariants.some((variant) =>
+        searchableTokens.some((token) => searchTokenMatches(variant, token)),
+      );
+    })) {
       return false;
     }
     if (
@@ -281,6 +355,8 @@ async function loadSupabaseProperties(id?: number): Promise<Property[]> {
       transactionType: row.transaction_type,
       priceUsd: Number(row.price_usd),
       neighborhood: row.neighborhood,
+      neighborhoodId: row.neighborhood_id == null ? null : Number(row.neighborhood_id),
+      avenueId: row.avenue_id == null ? null : Number(row.avenue_id),
       address: row.address ?? '',
       latitude: Number(row.latitude),
       longitude: Number(row.longitude),
@@ -290,7 +366,11 @@ async function loadSupabaseProperties(id?: number): Promise<Property[]> {
       imageUrl: media.find((item) => item.mediaType === 'image')?.url ?? row.image_url ?? '',
       contactName: row.contact_name,
       contactPhone: row.contact_phone,
+      ownerId: row.owner_id ?? null,
       isDemo: Boolean(row.is_demo),
+      documentStatus: row.document_status === 'complete_certified' || row.document_status === 'partially_available'
+        ? row.document_status
+        : null,
       media,
     };
   });
@@ -469,44 +549,85 @@ export function useCreateInquiry() {
 export function useEstimatePropertyValue() {
   return useMutation({
     mutationFn: async ({ data }: { data: ValuationInput }): Promise<ValuationResult> => {
-      const saleRates: Record<PropertyCategory, number> = {
-        house: 360,
-        apartment: 420,
-        land: 90,
-        commercial: 500,
-      };
-      const rentRates: Record<PropertyCategory, number> = {
-        house: 3.5,
-        apartment: 5,
-        land: 0.5,
-        commercial: 7,
-      };
-      const neighborhoodMultipliers: Record<string, number> = {
-        'Les Volcans': 1.25,
-        Himbi: 1.2,
-        Kyeshero: 1.05,
-        Katindo: 0.9,
-      };
-      const rate =
-        data.transactionType === 'sale' ? saleRates[data.category] : rentRates[data.category];
-      const midpointUsd = Math.round(
-        data.areaSqm * rate * (neighborhoodMultipliers[data.neighborhood] ?? 1),
-      );
-      const comparableCount = getProperties().filter(
-        (property) =>
-          property.category === data.category &&
-          property.neighborhood.toLocaleLowerCase() === data.neighborhood.toLocaleLowerCase(),
-      ).length;
+      let listings: MarketListing[];
+      if (supabase) {
+        const { data: rows, error } = await supabase
+          .from('properties')
+          .select('category, transaction_type, price_usd, neighborhood, area_sqm, bedrooms, bathrooms, is_demo')
+          .eq('status', 'published')
+          .eq('moderation_status', 'approved')
+          .eq('is_demo', false);
+        if (error) throw error;
 
+        listings = (rows ?? []).map((row) => ({
+          category: row.category,
+          transactionType: row.transaction_type,
+          priceUsd: Number(row.price_usd),
+          neighborhood: row.neighborhood,
+          areaSqm: Number(row.area_sqm),
+          bedrooms: row.bedrooms == null ? null : Number(row.bedrooms),
+          bathrooms: row.bathrooms == null ? null : Number(row.bathrooms),
+          isDemo: Boolean(row.is_demo),
+        }));
+      } else {
+        listings = getProperties().map((property) => ({
+          category: property.category,
+          transactionType: property.transactionType,
+          priceUsd: property.priceUsd,
+          neighborhood: property.neighborhood,
+          areaSqm: property.areaSqm,
+          bedrooms: property.bedrooms,
+          bathrooms: property.bathrooms,
+          isDemo: property.isDemo,
+        }));
+      }
+
+      const baseline = predictPropertyPrice(data, listings);
+      if (!groqPricePredictionEnabled) return baseline;
+      if (!supabase) {
+        throw new Error('La prédiction Groq nécessite une connexion à Supabase.');
+      }
+
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) throw sessionError;
+      if (!sessionData.session) {
+        return {
+          ...baseline,
+          method: `${baseline.method} La couche IA Groq est disponible après connexion à un compte.`,
+        };
+      }
+
+      const comparableListings = selectComparableListings(data, listings);
+      const { data: adjustment, error: functionError } = await supabase.functions.invoke<{
+        adjustmentPercent: number;
+        commentary: string;
+      }>('predict-property-price', {
+        body: { input: data, baseline, comparableListings },
+      });
+      if (functionError) {
+        throw new Error(`L’analyse Groq a échoué. Vérifiez la configuration de la fonction Supabase. ${functionError.message}`);
+      }
+      if (
+        !adjustment ||
+        !Number.isFinite(adjustment.adjustmentPercent) ||
+        adjustment.adjustmentPercent < -10 ||
+        adjustment.adjustmentPercent > 10 ||
+        typeof adjustment.commentary !== 'string' ||
+        adjustment.commentary.trim().length === 0
+      ) {
+        throw new Error('La réponse de l’IA Groq est invalide. Réessayez plus tard.');
+      }
+
+      const factor = 1 + adjustment.adjustmentPercent / 100;
+      const midpointUsd = Math.round(baseline.midpointUsd * factor);
       return {
-        estimateLowUsd: Math.round(midpointUsd * 0.8),
-        estimateHighUsd: Math.round(midpointUsd * 1.2),
+        ...baseline,
+        estimateLowUsd: Math.min(Math.round(baseline.estimateLowUsd * factor), midpointUsd),
+        estimateHighUsd: Math.max(Math.round(baseline.estimateHighUsd * factor), midpointUsd),
         midpointUsd,
-        comparableCount,
-        confidence: 'low',
-        method: 'Calcul indicatif du prototype à partir de la surface et de coefficients fixes par type de bien et quartier.',
-        disclaimer:
-          'Cette estimation est calculée localement à titre de démonstration ; elle ne repose pas sur des transactions réelles ni sur une expertise.',
+        method: `${baseline.method} Ajustement Groq de ${adjustment.adjustmentPercent.toFixed(1)} %, limité à ±10 %.`,
+        aiCommentary: adjustment.commentary.trim(),
+        aiAdjustmentPercent: adjustment.adjustmentPercent,
       };
     },
   });

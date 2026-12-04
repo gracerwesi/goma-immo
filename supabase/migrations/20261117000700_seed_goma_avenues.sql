@@ -126,3 +126,4 @@ FROM seed
 JOIN public.neighborhoods AS n ON n.name = seed.neighborhood_name
 CROSS JOIN LATERAL unnest(seed.avenue_names) AS avenue(name)
 ON CONFLICT (neighborhood_id, name) DO NOTHING;
+

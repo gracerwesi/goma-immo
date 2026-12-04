@@ -23,3 +23,4 @@ CREATE TABLE public.properties (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK ((status = 'published' AND published_at IS NOT NULL) OR status <> 'published')
 );
+
