@@ -2,13 +2,14 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link, useLocation } from 'wouter';
 import type { AuthError } from '@supabase/supabase-js';
 import { ArrowRight, Eye, EyeOff, House, ImagePlus } from 'lucide-react';
+import { SiApple, SiGoogle } from 'react-icons/si';
 import { useAuth } from '@/lib/auth-context';
 import { uploadProfilePhoto, validateProfilePhoto } from '@/lib/profile-photo';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 
 type AuthMode = 'sign-in' | 'sign-up';
 
-function getErrorMessage(error: AuthError) {
+function getErrorMessage(error: Error) {
   const message = error.message.toLowerCase();
   if (message.includes('invalid login credentials')) {
     return 'Adresse e-mail ou mot de passe incorrect.';
@@ -31,6 +32,7 @@ export function AuthPage({ mode, redirectTo = '/' }: { mode: AuthMode; redirectT
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [pendingProvider, setPendingProvider] = useState<'google' | 'apple' | null>(null);
 
   useEffect(() => {
     if (user && !pending && !keepRegistrationOpen) setLocation(redirectTo);
@@ -59,6 +61,31 @@ export function AuthPage({ mode, redirectTo = '/' }: { mode: AuthMode; redirectT
       }
     }
     setPhoto(selected);
+  };
+
+  const signInWithProvider = async (provider: 'google' | 'apple') => {
+    setError('');
+    setMessage('');
+    if (!supabase) {
+      setError('Configurez Supabase dans le fichier .env.local avant de continuer.');
+      return;
+    }
+
+    setPending(true);
+    setPendingProvider(provider);
+    try {
+      const { error: oauthError } = await supabase.auth.signInWithOAuth({
+        provider,
+        options: { redirectTo: new URL(redirectTo, window.location.origin).toString() },
+      });
+      if (oauthError) throw oauthError;
+    } catch (oauthError) {
+      setError(oauthError instanceof Error
+        ? getErrorMessage(oauthError)
+        : 'La connexion avec ce fournisseur a échoué. Veuillez réessayer.');
+      setPending(false);
+      setPendingProvider(null);
+    }
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -138,13 +165,37 @@ export function AuthPage({ mode, redirectTo = '/' }: { mode: AuthMode; redirectT
           {isAdminLogin
             ? 'Connectez-vous avec le compte auquel le rôle administrateur a été attribué dans Supabase.'
             : isSignUp
-            ? 'Créez un compte avec votre adresse e-mail pour rejoindre la plateforme.'
-            : 'Connectez-vous avec l’adresse e-mail et le mot de passe de votre compte.'}
+            ? 'Créez un compte avec votre adresse e-mail, Google ou Apple.'
+            : 'Connectez-vous avec votre adresse e-mail, Google ou Apple.'}
         </p>
 
         {!isSupabaseConfigured && (
           <div className="notice auth-config-notice" role="status">
             Pour activer l’authentification, créez un fichier <code>.env.local</code> à partir de <code>.env.example</code>, puis renseignez l’URL Supabase et la clé publishable/anon de votre projet.
+          </div>
+        )}
+
+        {!isAdminLogin && (
+          <div className="auth-social">
+            <button
+              className="auth-provider-button"
+              type="button"
+              disabled={pending || !isSupabaseConfigured}
+              onClick={() => void signInWithProvider('google')}
+            >
+              <SiGoogle aria-hidden="true" size={18} />
+              {pendingProvider === 'google' ? 'Redirection…' : 'Continuer avec Google'}
+            </button>
+            <button
+              className="auth-provider-button"
+              type="button"
+              disabled={pending || !isSupabaseConfigured}
+              onClick={() => void signInWithProvider('apple')}
+            >
+              <SiApple aria-hidden="true" size={20} />
+              {pendingProvider === 'apple' ? 'Redirection…' : 'Continuer avec Apple'}
+            </button>
+            <div className="auth-divider"><span>ou avec votre adresse e-mail</span></div>
           </div>
         )}
 
