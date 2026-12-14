@@ -221,6 +221,7 @@ function HomePage() {
   const [followingLocation, setFollowingLocation] = useState(false);
   const [locationMessage, setLocationMessage] = useState('');
   const positionWatchId = useRef<number | null>(null);
+  const bestPositionRef = useRef<{ latitude: number; longitude: number; accuracy: number } | null>(null);
   const params = useMemo(() => ({
     search: search || undefined,
     transactionType: transaction === 'all' ? undefined : transaction,
@@ -273,6 +274,7 @@ function HomePage() {
     setLocating(false);
     setCoordinates(null);
     setPositionAccuracy(null);
+    bestPositionRef.current = null;
     setLocationMessage('Suivi de la position arrêté.');
   };
   const locateNearby = () => {
@@ -281,16 +283,29 @@ function HomePage() {
       return;
     }
     setLocating(true);
-    setLocationMessage('');
+    setLocationMessage('Recherche du meilleur signal GPS…');
+    bestPositionRef.current = null;
     positionWatchId.current = navigator.geolocation.watchPosition(
       (position) => {
-        setCoordinates({
+        const accuracy = Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : 1000;
+        const currentBest = bestPositionRef.current;
+        if (currentBest && accuracy >= currentBest.accuracy) return;
+
+        const nextPosition = {
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
-        });
-        setPositionAccuracy(position.coords.accuracy);
+          accuracy,
+        };
+        bestPositionRef.current = nextPosition;
+        setCoordinates({ latitude: nextPosition.latitude, longitude: nextPosition.longitude });
+        setPositionAccuracy(accuracy);
         setLocating(false);
         setFollowingLocation(true);
+        setLocationMessage(accuracy <= 50
+          ? 'Position GPS précise obtenue.'
+          : accuracy <= 150
+            ? 'Position améliorée, précision moyenne.'
+            : 'Position approximative. Déplacez-vous à l’extérieur pour améliorer le GPS.');
       },
       (error) => {
         if (positionWatchId.current !== null) {
@@ -301,6 +316,7 @@ function HomePage() {
         setFollowingLocation(false);
         setCoordinates(null);
         setPositionAccuracy(null);
+        bestPositionRef.current = null;
         setLocationMessage(
           error.code === error.PERMISSION_DENIED
             ? 'Autorisez la position dans votre navigateur pour trouver les biens proches.'
@@ -412,7 +428,13 @@ function HomePage() {
                 </label>
               )}
               {locationMessage && <p className="geo-message" role="status">{locationMessage}</p>}
-              {coordinates && <p className="geo-message" role="status">Position suivie · précision GPS ±{Math.round(positionAccuracy ?? 0)} m · annonces dans un rayon de {radiusKm} km.</p>}
+              {coordinates && (
+                <p className="geo-message" role="status">
+                  Position suivie · précision estimée ±{Math.round(positionAccuracy ?? 0)} m
+                  {(positionAccuracy ?? 0) <= 50 ? ' · haute précision' : (positionAccuracy ?? 0) <= 150 ? ' · précision moyenne' : ' · faible précision'}
+                  {' · annonces dans un rayon de '}{radiusKm} km.
+                </p>
+              )}
             </div>
           </aside>
           <div className="listing-results">
@@ -1070,6 +1092,9 @@ function PublishPage() {
   const [removedMediaIds, setRemovedMediaIds] = useState<string[]>([]);
   const [geocodedLocation, setGeocodedLocation] = useState<{ query: string; result: GeocodedLocation } | null>(null);
   const manualSelectionQuery = useRef<string | null>(null);
+  const phonePositionWatchId = useRef<number | null>(null);
+  const phonePositionTimerId = useRef<number | null>(null);
+  const bestPhonePositionRef = useRef<{ latitude: number; longitude: number; accuracy: number } | null>(null);
   const [locationError, setLocationError] = useState('');
   const [locating, setLocating] = useState(false);
   const [deviceLocating, setDeviceLocating] = useState(false);
@@ -1111,16 +1136,26 @@ function PublishPage() {
       return;
     }
 
+    if (phonePositionWatchId.current !== null) navigator.geolocation.clearWatch(phonePositionWatchId.current);
+    if (phonePositionTimerId.current !== null) window.clearTimeout(phonePositionTimerId.current);
+
     setDeviceLocating(true);
-    navigator.geolocation.getCurrentPosition(
+    setLocationError('Recherche du meilleur signal GPS du téléphone…');
+    bestPhonePositionRef.current = null;
+
+    phonePositionWatchId.current = navigator.geolocation.watchPosition(
       (position) => {
-        const { latitude, longitude, accuracy } = position.coords;
+        const { latitude, longitude } = position.coords;
+        const accuracy = Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : 1000;
         if (!isWithinGoma(latitude, longitude)) {
           setLocationError('Le GPS indique une position hors de la zone de Goma. Placez-vous sur le bien ou choisissez son point sur la carte.');
-          setDeviceLocating(false);
           return;
         }
 
+        const currentBest = bestPhonePositionRef.current;
+        if (currentBest && accuracy >= currentBest.accuracy) return;
+
+        bestPhonePositionRef.current = { latitude, longitude, accuracy };
         manualSelectionQuery.current = locationSearchKey;
         setGeocodedLocation({
           query: locationSearchKey,
@@ -1133,10 +1168,17 @@ function PublishPage() {
             accuracy,
           },
         });
-        setLocationError('');
-        setDeviceLocating(false);
+        setLocationError(accuracy <= 50
+          ? `Position GPS précise obtenue, précision estimée ±${Math.round(accuracy)} m.`
+          : accuracy <= 150
+            ? `Position améliorée, précision estimée ±${Math.round(accuracy)} m.`
+            : `Position approximative, précision estimée ±${Math.round(accuracy)} m. Déplacez-vous à l’extérieur pour améliorer le GPS.`);
       },
       (error) => {
+        if (phonePositionWatchId.current !== null) {
+          navigator.geolocation.clearWatch(phonePositionWatchId.current);
+          phonePositionWatchId.current = null;
+        }
         setDeviceLocating(false);
         setLocationError(
           error.code === error.PERMISSION_DENIED
@@ -1148,6 +1190,18 @@ function PublishPage() {
       },
       { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
     );
+
+    phonePositionTimerId.current = window.setTimeout(() => {
+      if (phonePositionWatchId.current !== null) {
+        navigator.geolocation.clearWatch(phonePositionWatchId.current);
+        phonePositionWatchId.current = null;
+      }
+      phonePositionTimerId.current = null;
+      setDeviceLocating(false);
+      if (!bestPhonePositionRef.current) {
+        setLocationError('Aucune position GPS fiable n’a été obtenue. Réessayez à l’extérieur ou choisissez le point sur la carte.');
+      }
+    }, 15000);
   };
 
   useEffect(() => {
