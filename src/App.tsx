@@ -18,6 +18,7 @@ import {
   LogOut,
   LocateFixed,
   MapPin,
+  MessageCircle,
   Phone,
   ImagePlus,
   Pencil,
@@ -76,6 +77,12 @@ const documentStatusLabels: Record<PropertyDocumentStatus, string> = {
 };
 const formatUsd = (value: number) =>
   new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(value);
+const getWhatsAppNumber = (phone: string) => {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.startsWith('243')) return digits;
+  if (digits.startsWith('0')) return `243${digits.slice(1)}`;
+  return `243${digits}`;
+};
 const homeHeroImages = [
   '/images/Goma, Democratic Republic of Congo 🇨🇩.jpg',
   '/images/Goma SERENA.jpg',
@@ -646,7 +653,21 @@ function DetailRoute() {
             </form>
           )}
           {!property.isDemo && !user && <p className="status-note mt-3">Connectez-vous pour contacter l’annonceur dans la messagerie sécurisée.</p>}
-          {!property.isDemo && <a className="btn btn-light" href={`tel:${property.contactPhone}`} data-testid="link-appeler"><Phone size={15} /> Appeler {property.contactName}</a>}
+          {!property.isDemo && property.contactPhone && (
+            <div className="contact-options">
+              <div className="contact-phone"><span>Téléphone</span><strong>{property.contactPhone}</strong></div>
+              <div className="contact-actions">
+                <a className="btn btn-light" href={`tel:${property.contactPhone}`} data-testid="link-appeler"><Phone size={15} /> Appeler</a>
+                <a
+                  className="btn btn-primary"
+                  href={`https://wa.me/${getWhatsAppNumber(property.contactPhone)}?text=${encodeURIComponent(`Bonjour ${property.contactName}, je suis intéressé(e) par votre annonce « ${property.title} ».`)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="link-whatsapp"
+                ><MessageCircle size={15} /> WhatsApp</a>
+              </div>
+            </div>
+          )}
         </aside>
       </div>
     </main>
