@@ -568,6 +568,115 @@ button.admin-stat:hover { transform:translateY(-2px);border-color:hsl(var(--fore
   .app-home-content .image-chip,.app-home-content .demo-chip { top:6px;left:6px;padding:4px 5px;font-size:7px; }
   .app-home-content .demo-chip { right:6px;left:auto; }
 }
+
+/* Responsive safeguards for compact screens and wide content. */
+img, video { max-width: 100%; }
+.auth-header-actions,
+.topbar nav,
+.property-body,
+.detail-description,
+.conversation-panel,
+.message-composer,
+.managed-card-body,
+.moderation-card { min-width: 0; }
+.property-location,
+.property-title,
+.property-body,
+.detail-description p,
+.managed-card-body,
+.moderation-card-heading,
+.admin-property-meta { overflow-wrap: anywhere; }
+
+@media (max-width: 960px) {
+  .topbar nav { flex-wrap: nowrap; }
+  .topbar .container-wide { gap: 10px; }
+  .topbar nav > .nav-link { display: none; }
+  .auth-header-actions .nav-link { display: none; }
+  .auth-header-email { max-width: 110px; }
+  .footer-inner > div:nth-child(2) { flex-wrap: wrap; justify-content: flex-end; }
+}
+
+@media (max-width: 800px) {
+  .auth-header-email { display: none; }
+  .property-meta { flex-wrap: wrap; }
+  .promo-band .btn { width: 100%; }
+  .feature-list { width: 100%; }
+  .footer-inner > div:nth-child(2) { justify-content: flex-start; }
+  .admin-toolbar .status-note { align-self: flex-start; }
+  .auth-page { padding: 44px 0 64px; }
+  .auth-panel { max-width: 100%; }
+}
+
+@media (max-width: 560px) {
+  html, body, #root, .site-shell { max-width: 100%; overflow-x: hidden; }
+  .topbar { height: 60px; }
+  .topbar .brand-mark { width: 30px; height: 30px; }
+  .topbar nav { min-width: 0; gap: 5px; }
+  .topbar nav > .nav-link { display: none; }
+  .auth-header-actions { gap: 4px; }
+  .auth-header-actions .auth-header-button { display: inline-flex; }
+  .topbar .auth-header-actions .nav-link,
+  .topbar .auth-header-actions .auth-header-email { display: none; }
+  .auth-header-button { min-width: 38px; width: 38px; padding-inline: 0; }
+  .auth-header-button span { display: none; }
+  .auth-page { min-height: calc(100dvh - 150px); padding: 28px 0 48px; }
+  .auth-panel { width: 100%; }
+  .auth-panel h1 { font-size: 30px; }
+  .auth-form { gap: 13px; }
+  .auth-brand { margin-bottom: 24px; }
+  .form-panel { border-radius: 8px; }
+  .form-layout { padding-bottom: 56px; }
+  .form-aside { padding: 18px; }
+  .detail-head { padding-top: 32px; }
+  .detail-head h1 { font-size: 34px; }
+  .detail-hero { height: 260px; }
+  .detail-content { gap: 18px; }
+  .feature-list { grid-template-columns: 1fr; }
+  .feature { padding: 12px 0; }
+  .contact-card { padding: 18px; }
+  .section-head { width: 100%; }
+  .section-head .btn { width: 100%; }
+  .cards-grid { width: 100%; }
+  .property-meta { gap: 8px 12px; }
+  .property-meta span:last-child { max-width: 100%; }
+  .messages-layout { width: 100%; }
+  .conversation-list { max-height: 210px; }
+  .conversation-header { padding: 14px 16px; }
+  .message-list { min-height: 220px; max-height: 380px; padding: 14px; }
+  .chat-message { max-width: 92%; }
+  .message-composer { padding: 12px 14px; }
+  .message-composer .btn { width: 100%; }
+  .managed-actions .btn,
+  .admin-header .btn,
+  .auth-submit { width: 100%; }
+  .managed-card,
+  .moderation-card { padding: 15px; }
+  .media-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .media-preview { height: 110px; }
+  .admin-header { width: 100%; }
+  .admin-header h1 { font-size: 32px; }
+  .admin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-stat { min-width: 0; }
+  .admin-tabs { width: 100%; gap: 16px; }
+  .admin-search { width: 100%; }
+  .admin-recent-row { grid-template-columns: 82px minmax(0, 1fr); }
+  .footer-inner > div:nth-child(2) { width: 100%; gap: 12px 18px; }
+}
+
+@media (max-width: 360px) {
+  .container-wide,
+  .topbar .container-wide,
+  .app-home-hero .hero-inner { width: calc(100% - 20px); }
+  .brand-mark { display: none; }
+  .font-display { font-size: 16px !important; }
+  .topbar nav { gap: 4px; }
+  .auth-header-button { min-width: 36px; width: 36px; }
+  .app-home-hero h1 { font-size: 26px; }
+  .app-home-hero .hero-search .btn { padding-inline: 10px; }
+  .admin-stats { grid-template-columns: 1fr; }
+  .app-home-content .property-card { grid-template-columns: 100px minmax(0, 1fr); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hero-background-image { transition:none;animation:none !important; }
 }
