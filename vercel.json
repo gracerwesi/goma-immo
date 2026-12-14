@@ -1,4 +1,10 @@
 {
   "installCommand": "npm ci",
-  "outputDirectory": "dist/public"
+  "outputDirectory": "dist/public",
+  "rewrites": [
+    {
+      "source": "/((?!assets/|images/|logo-goma-immo-mark.svg|robots.txt).*)",
+      "destination": "/index.html"
+    }
+  ]
 }
